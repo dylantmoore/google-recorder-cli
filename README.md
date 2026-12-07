@@ -98,6 +98,19 @@ Credentials are stored at `~/.config/google-recorder/auth.json` with restricted
 permissions (owner-only read/write). The file contains your browser cookies, so
 treat it as sensitive.
 
+### The API key (handled for you)
+
+Every Recorder API call must carry an `X-Goog-Api-Key` header. That key is public
+(it ships inside the recorder.google.com frontend) but it can rotate; without it
+Google answers `403 Method doesn't allow unregistered callers`. The CLI captures
+it automatically: while the login/refresh page is open it reads the key off the
+web app's own network traffic, verifies it with a real `GetRecordingList` call,
+and saves it next to your cookies. If a saved key is later rejected, the CLI
+re-captures it (or falls back to the built-in default key) and retries — you
+should never have to copy it out of DevTools.
+
+Only if you want to pin a different key: `google-recorder auth --api-key <key>`.
+
 ## Commands
 
 ### `auth` — Set up authentication
@@ -114,6 +127,9 @@ google-recorder auth --refresh
 
 # Fallback: paste a Cookie header from DevTools
 google-recorder auth --manual
+
+# Override the API key manually (normally captured automatically)
+google-recorder auth --api-key <key>
 
 # Select a Google account index if the profile has several (default: 0)
 google-recorder auth --authuser 1
@@ -306,7 +322,10 @@ Run `google-recorder auth` to set up or refresh your cookies.
 Your cookies have expired. Re-authenticate by running `google-recorder auth` again.
 
 ### "API request failed: 403"
-Wrong account index. Try different `--authuser` values (0, 1, 2, etc.) when running `google-recorder auth --authuser N`.
+Either the wrong account index or a rejected API key. The CLI normally handles the
+key itself (re-captures it, otherwise falls back to the built-in default), so a
+persistent 403 usually means the wrong account: try different `--authuser` values
+(0, 1, 2, etc.) when running `google-recorder auth --authuser N`.
 
 ### "Audio download failed: 404"
 Your cookies may need refreshing. Audio downloads use a different Google endpoint (`usercontent.recorder.google.com`) than transcripts and may be more sensitive to cookie freshness. Re-authenticate with `google-recorder auth`.

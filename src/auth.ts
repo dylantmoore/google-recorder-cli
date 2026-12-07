@@ -15,6 +15,25 @@ import type { AuthData } from './types.js';
 const CONFIG_DIR = join(homedir(), '.config', 'google-recorder');
 const AUTH_FILE = join(CONFIG_DIR, 'auth.json');
 
+/** Host that serves the Recorder gRPC-web PlaybackService. */
+const RECORDER_API_HOST = 'pixelrecorder-pa.clients6.google.com';
+
+/**
+ * Public `X-Goog-Api-Key` used by the recorder.google.com web app.
+ *
+ * It ships in the frontend bundle, so it is not a secret — but it can rotate.
+ * The browser login captures the *live* key from network traffic and uses that
+ * first; this constant is only the last-resort fallback for sessions where no
+ * Recorder request is observed (e.g. an expired login that never reaches the app).
+ */
+export const DEFAULT_API_KEY = 'AIzaSyCqafaaFzCP07GzWUSRw0oXErxSlrEX2Ro';
+
+/** Pull the SAPISID value out of a raw `Cookie:` header string. */
+export function extractSapisid(cookies: string): string | null {
+  const match = cookies.match(/SAPISID=([^;]+)/);
+  return match ? match[1] : null;
+}
+
 // ============================================================================
 // Auth File Operations
 // ============================================================================
@@ -45,23 +64,19 @@ export function saveAuth(cookies: string, authUser: number, apiKey?: string): vo
     mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   }
 
-  const sapisidMatch = cookies.match(/SAPISID=([^;]+)/);
-  if (!sapisidMatch) {
+  const sapisid = extractSapisid(cookies);
+  if (!sapisid) {
     throw new Error('SAPISID cookie not found in provided cookies');
   }
 
-  // Preserve existing apiKey if not provided
+  // Prefer the freshly captured key, then a previously saved one, then the
+  // built-in public web key. The key is required: without it Google rejects
+  // every call with 403 "Method doesn't allow unregistered callers".
   const existingAuth = loadAuth();
-  const resolvedApiKey = apiKey || existingAuth?.apiKey || '';
-
-  if (!resolvedApiKey) {
-    console.log('\nNote: No API key set. You can extract it from Chrome DevTools:');
-    console.log('  Look for the "X-Goog-Api-Key" header in requests to pixelrecorder-pa.clients6.google.com');
-    console.log('  Then run: google-recorder auth --api-key <key>\n');
-  }
+  const resolvedApiKey = apiKey || existingAuth?.apiKey || DEFAULT_API_KEY;
 
   const data: AuthData = {
-    sapisid: sapisidMatch[1],
+    sapisid,
     cookies,
     authUser,
     apiKey: resolvedApiKey,
@@ -71,10 +86,26 @@ export function saveAuth(cookies: string, authUser: number, apiKey?: string): vo
   writeFileSync(AUTH_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
 }
 
+/**
+ * Update just the API key on an existing auth file, ignoring failures.
+ * Used when the key is recovered lazily (e.g. on a 403 during a normal command).
+ */
+export function persistApiKey(apiKey: string): void {
+  if (!apiKey) return;
+  const auth = loadAuth();
+  if (!auth || auth.apiKey === apiKey) return;
+  try {
+    auth.apiKey = apiKey;
+    writeFileSync(AUTH_FILE, JSON.stringify(auth, null, 2), { mode: 0o600 });
+  } catch {
+    // Non-fatal — the in-memory auth still has the new key.
+  }
+}
+
 export function saveApiKey(apiKey: string): void {
   const auth = loadAuth();
   if (!auth) {
-    console.error('No auth file found. Run `google-recorder auth --chrome` first.');
+    console.error('No auth file found. Run `google-recorder auth` first.');
     process.exit(1);
   }
   auth.apiKey = apiKey;
@@ -88,24 +119,35 @@ export function saveApiKey(apiKey: string): void {
 export async function testAuth(): Promise<boolean> {
   const auth = loadAuth();
   if (!auth) return false;
+  return testAuthData(auth);
+}
 
+/**
+ * Test a specific set of credentials + API key against GetRecordingList.
+ *
+ * Takes explicit values (rather than reading auth.json) so the browser login
+ * can validate freshly captured cookies/keys before deciding what to save.
+ */
+export async function testAuthData(
+  data: Pick<AuthData, 'sapisid' | 'cookies' | 'authUser' | 'apiKey'>
+): Promise<boolean> {
   const timestamp = Math.floor(Date.now() / 1000);
   const hash = createHash('sha1')
-    .update(`${timestamp} ${auth.sapisid} https://recorder.google.com`)
+    .update(`${timestamp} ${data.sapisid} https://recorder.google.com`)
     .digest('hex');
 
   try {
     const response = await fetch(
-      'https://pixelrecorder-pa.clients6.google.com/$rpc/java.com.google.wireless.android.pixel.recorder.protos.PlaybackService/GetRecordingList',
+      `https://${RECORDER_API_HOST}/$rpc/java.com.google.wireless.android.pixel.recorder.protos.PlaybackService/GetRecordingList`,
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json+protobuf',
-          'X-Goog-Api-Key': auth.apiKey,
+          'X-Goog-Api-Key': data.apiKey,
           'Authorization': `SAPISIDHASH ${timestamp}_${hash}`,
-          'X-Goog-AuthUser': String(auth.authUser),
+          'X-Goog-AuthUser': String(data.authUser),
           'Origin': 'https://recorder.google.com',
-          'Cookie': auth.cookies,
+          'Cookie': data.cookies,
         },
         body: JSON.stringify([[{ '1': timestamp }], 1]),
       }
@@ -135,7 +177,8 @@ export async function runAuthCommand(options: { check?: boolean; authuser?: stri
 
     console.log(`Auth file: ${AUTH_FILE}`);
     console.log(`Auth user: ${auth.authUser}`);
-    console.log(`Saved at: ${auth.savedAt}`);
+    console.log(`API key:   ${auth.apiKey ? `${auth.apiKey.slice(0, 8)}...${auth.apiKey.slice(-4)}` : '(none - will use the built-in web key)'}`);
+    console.log(`Saved at:  ${auth.savedAt}`);
     console.log('\nTesting authentication...');
 
     const valid = await testAuth();

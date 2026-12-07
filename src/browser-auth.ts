@@ -9,10 +9,11 @@ import { chromium } from 'playwright-core';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { saveAuth, testAuth } from './auth.js';
+import { DEFAULT_API_KEY, extractSapisid, loadAuth, saveAuth, testAuth, testAuthData } from './auth.js';
 
 const CONFIG_DIR = join(homedir(), '.config', 'google-recorder');
 const RECORDER_URL = 'https://recorder.google.com';
+const RECORDER_API_HOST = 'pixelrecorder-pa.clients6.google.com';
 // Generous window so SSO redirects + 2FA/Duo can be completed at the user's pace.
 // Override with GOOGLE_RECORDER_LOGIN_TIMEOUT_MS (0 = wait indefinitely).
 const LOGIN_TIMEOUT_MS = (() => {
@@ -39,6 +40,99 @@ type CookieSource = {
   cookies(urls?: string[]): Promise<Array<{ name: string; value: string }>>;
 };
 
+type RequestLike = { url(): string; headers(): Record<string, string> };
+
+/**
+ * Context shape subset needed to observe requests. Kept structural so both a
+ * Playwright BrowserContext and a CDP-connected context work here.
+ */
+type RequestObservable = {
+  on(event: 'request', listener: (request: RequestLike) => void): unknown;
+  off?(event: 'request', listener: (request: RequestLike) => void): unknown;
+};
+
+/**
+ * Collects `X-Goog-Api-Key` values from the Recorder web app's own network
+ * traffic. That is how the CLI learns the (rotating) public API key without
+ * asking the user to dig through DevTools: the key goes out on every call the
+ * web app makes, so we just read it off the wire.
+ */
+export type ApiKeyCollector = {
+  /** Keys seen on Recorder API calls — the ones we actually want. */
+  recorderKeys: string[];
+  /** Keys seen on other Google API calls (last-resort candidates). */
+  otherKeys: string[];
+  dispose: () => void;
+};
+
+export function attachApiKeyCollector(context: RequestObservable): ApiKeyCollector {
+  const recorderKeys: string[] = [];
+  const otherKeys: string[] = [];
+
+  const onRequest = (request: RequestLike): void => {
+    try {
+      const url = request.url();
+      const isRecorderApi = url.includes(RECORDER_API_HOST);
+      if (!isRecorderApi && !url.includes('clients6.google.com')) return;
+
+      const key = request.headers()['x-goog-api-key'];
+      if (!key) return;
+
+      const bucket = isRecorderApi ? recorderKeys : otherKeys;
+      if (!bucket.includes(key)) bucket.push(key);
+    } catch {
+      // Request already finished / headers unavailable — nothing to do.
+    }
+  };
+
+  context.on('request', onRequest);
+
+  return {
+    recorderKeys,
+    otherKeys,
+    dispose: () => {
+      try {
+        context.off?.('request', onRequest);
+      } catch {
+        // Context already closed.
+      }
+    },
+  };
+}
+
+/**
+ * Pick the API key that actually authorizes the Recorder API.
+ *
+ * Order: keys observed on Recorder API traffic → keys from other Google APIs →
+ * the previously saved key → the built-in public web key. Each candidate is
+ * validated with a real GetRecordingList call so we never persist a blocked key
+ * (for example the key that belongs to a *different* Google API).
+ */
+async function resolveApiKey(
+  collector: ApiKeyCollector | null,
+  credentials: { sapisid: string; cookies: string; authUser: number }
+): Promise<{ apiKey: string; validated: boolean }> {
+  const candidates: string[] = [];
+  const add = (key: string | null | undefined): void => {
+    if (key && !candidates.includes(key)) candidates.push(key);
+  };
+
+  for (const key of collector?.recorderKeys ?? []) add(key);
+  for (const key of collector?.otherKeys ?? []) add(key);
+  add(loadAuth()?.apiKey);
+  add(DEFAULT_API_KEY);
+
+  for (const apiKey of candidates) {
+    if (await testAuthData({ ...credentials, apiKey })) {
+      return { apiKey, validated: true };
+    }
+  }
+
+  // Nothing validated (expired session, offline, …): keep the best guess so the
+  // next run can still work once the session is fresh.
+  return { apiKey: candidates[0] ?? DEFAULT_API_KEY, validated: false };
+}
+
 function readBridgeDaemonState(): { port: number; profileDir: string } | null {
   try {
     const parsed = JSON.parse(readFileSync(BRIDGE_DAEMON_PATH, 'utf8')) as Partial<{
@@ -55,12 +149,14 @@ function readBridgeDaemonState(): { port: number; profileDir: string } | null {
 }
 
 /**
- * Extract cookies from a Playwright browser context and save them.
+ * Extract cookies from a Playwright browser context and save them, together with
+ * the API key observed in the same browsing session.
  */
 async function extractAndSaveCookies(
   context: CookieSource,
   authUser: number,
-  quiet = false
+  quiet = false,
+  collector: ApiKeyCollector | null = null
 ): Promise<boolean> {
   // Get cookies from all relevant Google domains
   const cookies = await context.cookies([
@@ -88,13 +184,28 @@ async function extractAndSaveCookies(
   const cookieString = cookieParts.join('; ');
 
   // Check for SAPISID (required for gRPC API auth)
-  const hasSapisid = cookies.some((c) => c.name === 'SAPISID');
-  if (!hasSapisid) {
+  const sapisid = extractSapisid(cookieString);
+  if (!sapisid) {
     if (!quiet) console.log('SAPISID cookie not found. Login may not have completed.');
     return false;
   }
 
-  saveAuth(cookieString, authUser);
+  // Capture the API key too — without it every API call fails with 403.
+  const { apiKey, validated } = await resolveApiKey(collector, {
+    sapisid,
+    cookies: cookieString,
+    authUser,
+  });
+
+  if (!quiet) {
+    if (validated) {
+      console.log(`API key captured (${apiKey.slice(0, 8)}...${apiKey.slice(-4)}) and verified.`);
+    } else {
+      console.log('Could not verify the API key yet (the session may still be settling).');
+    }
+  }
+
+  saveAuth(cookieString, authUser, apiKey);
   return true;
 }
 
@@ -109,7 +220,26 @@ async function refreshCookiesFromBridgeDaemon(authUser: number): Promise<boolean
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${bridge.port}`);
     const context = browser.contexts()[0];
     if (!context) return false;
-    return await extractAndSaveCookies(context, authUser, true);
+    const collector = attachApiKeyCollector(context);
+    try {
+      // Only touch a tab that is *already* on Recorder (the daemon may be driving
+      // other pages); reloading it makes the app re-issue API calls, which is how
+      // the collector sees the current X-Goog-Api-Key.
+      const page = context.pages().find((p) => {
+        try {
+          return p.url().includes('recorder.google.com');
+        } catch {
+          return false;
+        }
+      });
+      if (page) {
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+        await page.waitForTimeout(3000).catch(() => {});
+      }
+      return await extractAndSaveCookies(context, authUser, true, collector);
+    } finally {
+      collector.dispose();
+    }
   } catch {
     return false;
   }
@@ -143,11 +273,15 @@ export async function browserAuth(authUser: number): Promise<void> {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes('channel') || msg.includes('chrome') || msg.includes('executable')) {
       console.error('Could not find Chrome. Make sure Google Chrome is installed.');
-      console.error('On macOS: Install from https://www.google.com/chrome/');
+      console.error('Install from https://www.google.com/chrome/ and re-run `google-recorder auth`.');
       process.exit(1);
     }
     throw error;
   }
+
+  // Watch the page's own API traffic so we can capture the X-Goog-Api-Key
+  // (required by every Recorder call) without any manual DevTools work.
+  const keyCollector = attachApiKeyCollector(context);
 
   try {
     const page = context.pages()[0] || await context.newPage();
@@ -227,12 +361,13 @@ export async function browserAuth(authUser: number): Promise<void> {
       console.log('Already logged in to Google Recorder.');
     }
 
-    // Small delay to ensure all cookies are set
+    // Small delay to ensure all cookies are set *and* the app has fired its
+    // Recorder API calls, so the API key collector has something to read.
     await page.waitForTimeout(2000);
 
-    // Extract and save cookies
-    console.log('Extracting cookies...');
-    const saved = await extractAndSaveCookies(context, authUser);
+    // Extract and save cookies (+ API key)
+    console.log('Extracting cookies and API key...');
+    const saved = await extractAndSaveCookies(context, authUser, false, keyCollector);
 
     if (!saved) {
       console.error('\nFailed to extract cookies. Please try again.');
@@ -240,7 +375,7 @@ export async function browserAuth(authUser: number): Promise<void> {
       process.exit(1);
     }
 
-    console.log('Cookies saved.\n');
+    console.log('Credentials saved.\n');
 
     // Test the saved cookies
     console.log('Testing authentication...');
@@ -253,6 +388,7 @@ export async function browserAuth(authUser: number): Promise<void> {
       console.log('Try running `google-recorder auth --check` in a moment.');
     }
   } finally {
+    keyCollector.dispose();
     await context.close();
   }
 }
@@ -288,6 +424,8 @@ export async function refreshCookies(authUser: number): Promise<boolean> {
     return false;
   }
 
+  const keyCollector = attachApiKeyCollector(context);
+
   try {
     const page = context.pages()[0] || await context.newPage();
     try {
@@ -312,7 +450,14 @@ export async function refreshCookies(authUser: number): Promise<boolean> {
       let url = '';
       try { url = page.url(); } catch { /* between navigations */ }
       if (hasSapisid && url.includes('recorder.google.com') && !url.includes('/about')) {
-        return await extractAndSaveCookies(context, authUser, true);
+        // Signed in. Give the app a moment to issue its Recorder API calls so the
+        // API key collector can pick the key off the wire (it is needed for every
+        // request; without it Google answers 403 "unregistered callers").
+        const keyDeadline = Date.now() + 8000;
+        while (Date.now() < keyDeadline && keyCollector.recorderKeys.length === 0) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        return await extractAndSaveCookies(context, authUser, true, keyCollector);
       }
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -321,6 +466,7 @@ export async function refreshCookies(authUser: number): Promise<boolean> {
   } catch {
     return false;
   } finally {
+    keyCollector.dispose();
     await context.close();
   }
 }
