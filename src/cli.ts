@@ -425,6 +425,7 @@ program
         console.log(`Saved at: ${data.savedAt}`);
         console.log(`Has cookies: ${!!data.cookies}`);
         console.log(`Has SAPISID: ${!!data.sapisid}`);
+        console.log(`Has API key: ${!!data.apiKey}`);
       } catch {
         console.log('(Could not read auth file)');
       }

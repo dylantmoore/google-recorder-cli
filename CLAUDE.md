@@ -39,6 +39,27 @@ prompted for the macOS password (the original bug: ~4 prompts per session). Remo
 `--chrome` is now a deprecated alias for the browser login. `chrome-cookies.ts` and the
 `better-sqlite3` dependency are gone.
 
+### The API key (why commands used to die right after auth)
+Every PlaybackService call needs an `X-Goog-Api-Key` header; cookies alone are not enough.
+Without it Google answers `403 Method doesn't allow unregistered callers (callers without
+established identity)` — which looked like "auth worked, nothing else does".
+
+The key is public (baked into the recorder.google.com frontend) but can rotate, so it is
+**captured, not hardcoded**:
+- `browser-auth.ts` → `attachApiKeyCollector(context)` listens for `request` events and reads
+  `x-goog-api-key` off Recorder API traffic (`pixelrecorder-pa.clients6.google.com` first, other
+  `clients6.google.com` hosts as weaker candidates).
+- `resolveApiKey()` validates each candidate with a real `GetRecordingList` call
+  (`testAuthData`), so a key belonging to a *different* Google API is never saved. Order:
+  observed Recorder keys → other observed keys → previously saved key → `DEFAULT_API_KEY`
+  (`auth.ts`), the built-in public web key used as last resort.
+- `saveAuth(cookies, authUser, apiKey)` persists cookies **and** key together; it also defaults
+  to `DEFAULT_API_KEY` so an older auth.json without a key keeps working.
+- Runtime self-healing: `api.ts` `ensureAuth` fills a missing key; `apiRequest` treats a 403
+  whose body looks like an API-key error as recoverable — it re-captures via
+  `tryAutoRefresh()` (headless) and, failing that, retries once with `DEFAULT_API_KEY`
+  (`persistApiKey`). 401 keeps its own refresh-then-interactive path.
+
 ### Env vars
 - `GOOGLE_RECORDER_LOGIN_TIMEOUT_MS` — interactive login wait (default `600000`; `0` = unlimited;
   use for slow SSO/Duo).

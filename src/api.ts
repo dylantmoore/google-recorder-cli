@@ -14,13 +14,18 @@ import type {
   RecordingListResponse,
   TranscriptionResponse,
 } from './types.js';
-import { loadAuth } from './auth.js';
+import { loadAuth, persistApiKey, DEFAULT_API_KEY } from './auth.js';
 
 const API_BASE =
   'https://pixelrecorder-pa.clients6.google.com/$rpc/java.com.google.wireless.android.pixel.recorder.protos.PlaybackService';
 const ORIGIN = 'https://recorder.google.com';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Google returns this when the API key is missing, blocked, or rotated. */
+function isApiKeyError(body: string): boolean {
+  return /unregistered callers|api[_ ]?key/i.test(body);
+}
 
 // ============================================================================
 // Authentication
@@ -106,7 +111,9 @@ function makeApiRequest<T>(
 }
 
 /**
- * Make an authenticated API request with automatic cookie refresh on 401.
+ * Make an authenticated API request with automatic recovery:
+ * - 401 → silent headless cookie+key refresh, then one-tap interactive re-login
+ * - 403 API-key errors → re-capture the (rotating) key, else use the built-in one
  */
 async function apiRequest<T>(
   endpoint: string,
@@ -115,29 +122,52 @@ async function apiRequest<T>(
   onAuthRefreshed?: (newAuth: AuthData) => void
 ): Promise<T> {
   let response = await makeApiRequest(endpoint, body, auth);
+  let text = await response.text();
 
   // On 401: silent headless refresh first; if that can't recover, fall back to a
   // one-tap interactive re-login (when running in a terminal). Then retry.
   if (response.status === 401) {
     const freshAuth = (await tryAutoRefresh(auth.authUser)) ?? (await tryInteractiveRelogin(auth.authUser));
-    if (freshAuth) {
-      process.stderr.write('Authentication refreshed.\n');
-      onAuthRefreshed?.(freshAuth);
-      response = await makeApiRequest(endpoint, body, freshAuth);
-    } else {
+    if (!freshAuth) {
       throw new Error(
         'Authentication expired and could not be refreshed automatically.\n' +
         'Run `google-recorder auth` to sign in again (no password stored or prompted).'
       );
     }
+    process.stderr.write('Authentication refreshed.\n');
+    onAuthRefreshed?.(freshAuth);
+    response = await makeApiRequest(endpoint, body, freshAuth);
+    text = await response.text();
+    auth = freshAuth;
+  }
+
+  // On a 403 caused by the API key: re-capture it from the browser profile
+  // (the web app's key can rotate), falling back to the built-in public key.
+  if (response.status === 403 && isApiKeyError(text)) {
+    const freshAuth = await tryAutoRefresh(auth.authUser);
+    if (freshAuth && freshAuth.apiKey !== auth.apiKey) {
+      onAuthRefreshed?.(freshAuth);
+      response = await makeApiRequest(endpoint, body, freshAuth);
+      text = await response.text();
+      auth = freshAuth;
+    }
+    if (!response.ok && auth.apiKey !== DEFAULT_API_KEY) {
+      const fallback: AuthData = { ...auth, apiKey: DEFAULT_API_KEY };
+      const retry = await makeApiRequest(endpoint, body, fallback);
+      const retryText = await retry.text();
+      if (retry.ok) {
+        persistApiKey(DEFAULT_API_KEY);
+        onAuthRefreshed?.(fallback);
+        response = retry;
+        text = retryText;
+      }
+    }
   }
 
   if (!response.ok) {
-    const text = await response.text();
     throw new Error(`API request failed: ${response.status} ${response.statusText} - ${text}`);
   }
 
-  const text = await response.text();
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -168,16 +198,14 @@ export class RecorderAPI {
   private ensureAuth(): AuthData {
     if (!this.auth || !this.auth.sapisid) {
       throw new Error(
-        'Not authenticated. Run `google-recorder auth --chrome` to set up authentication.'
+        'Not authenticated. Run `google-recorder auth` to set up authentication.'
       );
     }
     if (!this.auth.apiKey) {
-      throw new Error(
-        'No API key configured. Extract it from Chrome DevTools:\n' +
-        '  1. Open recorder.google.com, open DevTools (Network tab)\n' +
-        '  2. Find the "X-Goog-Api-Key" header in any request to pixelrecorder-pa\n' +
-        '  3. Run: google-recorder auth --api-key <key>'
-      );
+      // Older auth files (and any capture that missed the key) have no API key.
+      // Fall back to the public key the web app uses so the command still works.
+      this.auth.apiKey = DEFAULT_API_KEY;
+      persistApiKey(DEFAULT_API_KEY);
     }
     return this.auth;
   }
